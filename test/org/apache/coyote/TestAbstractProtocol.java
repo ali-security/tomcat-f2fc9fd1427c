@@ -92,6 +92,44 @@ public class TestAbstractProtocol {
 
 
     /**
+     * Direct HTTP/2 connection ({@code upgradeToken == null}): the leftover
+     * input must be copied out of the HTTP/1.1 processor before that processor
+     * is released into the shared pool.
+     */
+    @Test
+    public void testLeftoverInputNotMixedUpOnDirectHttp2Upgrade() throws Exception {
+        doTestLeftoverInputNotMixedUp(false);
+    }
+
+
+    /**
+     * Direct HTTP/2 connection ({@code upgradeToken == null}) when no h2c
+     * upgrade protocol is configured (CVE-2020-13934): the connection is closed
+     * and the HTTP/1.1 processor must be recycled and released rather than
+     * leaked.
+     */
+    @Test
+    public void testProcessorReleasedOnDirectHttp2WithoutH2c() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false, false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterHttp11Processor http11Processor = new TesterHttp11Processor(false);
+        wrapper.setCurrentProcessor(http11Processor);
+
+        SocketState state = handler.process(wrapper, SocketEvent.OPEN_READ);
+
+        Assert.assertEquals(SocketState.CLOSED, state);
+        Assert.assertNull("The HTTP/1.1 processor should have been disassociated" +
+                " from the closed connection", wrapper.getCurrentProcessor());
+        Assert.assertTrue("The HTTP/1.1 processor should have been recycled and" +
+                " released when the direct HTTP/2 connection was closed" +
+                " (CVE-2020-13934)", http11Processor.isRecycled());
+    }
+
+
+    /**
      * HTTP upgrade token present ({@code upgradeToken != null}, e.g. an
      * {@code Upgrade: h2c} request or a Servlet API upgrade): the leftover input
      * must be copied out of the HTTP/1.1 processor before that processor is
@@ -177,6 +215,7 @@ public class TestAbstractProtocol {
                 new byte[LEFTOVER_OFFSET + PIPELINED_BY_THIS_CLIENT.length];
         private boolean upgradeRequested = true;
         private SocketWrapperBase<?> lastWrapper = null;
+        private boolean recycled = false;
 
         TesterHttp11Processor(boolean useUpgradeToken) {
             this.useUpgradeToken = useUpgradeToken;
@@ -233,9 +272,14 @@ public class TestAbstractProtocol {
             return ByteBuffer.wrap(inputBuffer, LEFTOVER_OFFSET, PIPELINED_BY_THIS_CLIENT.length);
         }
 
+        boolean isRecycled() {
+            return recycled;
+        }
+
         @Override
         public void recycle() {
             // As per Http11Processor, recycling does not clear the input buffer.
+            recycled = true;
         }
 
         @Override
@@ -381,18 +425,25 @@ public class TestAbstractProtocol {
         private static final Log log = LogFactory.getLog(TesterProtocol.class);
 
         private final boolean useUpgradeToken;
+        private final boolean h2cConfigured;
         private final NioEndpoint testerEndpoint;
         private AbstractProtocol.ConnectionHandler<NioChannel> handler;
         private SocketWrapperBase<NioChannel> otherWrapper;
         private boolean concurrentConnectionServed = false;
 
         TesterProtocol(boolean useUpgradeToken) {
-            this(useUpgradeToken, new NioEndpoint());
+            this(useUpgradeToken, true);
         }
 
-        private TesterProtocol(boolean useUpgradeToken, NioEndpoint endpoint) {
+        TesterProtocol(boolean useUpgradeToken, boolean h2cConfigured) {
+            this(useUpgradeToken, h2cConfigured, new NioEndpoint());
+        }
+
+        private TesterProtocol(boolean useUpgradeToken, boolean h2cConfigured,
+                NioEndpoint endpoint) {
             super(endpoint);
             this.useUpgradeToken = useUpgradeToken;
+            this.h2cConfigured = h2cConfigured;
             this.testerEndpoint = endpoint;
         }
 
@@ -421,7 +472,7 @@ public class TestAbstractProtocol {
 
         @Override
         protected UpgradeProtocol getUpgradeProtocol(String name) {
-            if (useUpgradeToken || !"h2c".equals(name)) {
+            if (useUpgradeToken || !h2cConfigured || !"h2c".equals(name)) {
                 return null;
             }
             return new TesterUpgradeProtocol();
